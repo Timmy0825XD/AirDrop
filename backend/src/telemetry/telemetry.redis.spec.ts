@@ -4,8 +4,26 @@ import { TELEMETRY_CHANNEL, TelemetryRedis } from './telemetry.redis';
 /** Redis falso: la conexión del suscriptor reparte lo que se publica. */
 class FakeRedis {
   static subscribers: FakeRedis[] = [];
+  static clients: FakeRedis[] = [];
   private listeners: Array<(channel: string, message: string) => void> = [];
   private channels = new Set<string>();
+  private events = new Map<string, Array<() => void>>();
+  status = 'ready';
+
+  constructor(
+    _url?: string,
+    readonly options?: { retryStrategy?: (times: number) => number | null },
+  ) {
+    FakeRedis.clients.push(this);
+  }
+
+  /** Simula una caída o una reconexión de esta conexión. */
+  emit(event: 'close' | 'ready') {
+    this.status = event === 'close' ? 'reconnecting' : 'ready';
+    for (const listener of this.events.get(event) ?? []) {
+      listener();
+    }
+  }
 
   connect = jest.fn(() => Promise.resolve());
   ping = jest.fn(() => Promise.resolve('PONG'));
@@ -14,12 +32,16 @@ class FakeRedis {
   on(event: string, listener: (channel: string, message: string) => void) {
     if (event === 'message') {
       this.listeners.push(listener);
+    } else {
+      const list = this.events.get(event) ?? [];
+      list.push(listener as () => void);
+      this.events.set(event, list);
     }
     return this;
   }
 
   duplicate() {
-    const subscriber = new FakeRedis();
+    const subscriber = new FakeRedis(undefined, this.options);
     FakeRedis.subscribers.push(subscriber);
     return subscriber;
   }
@@ -59,6 +81,34 @@ function build() {
 describe('TelemetryRedis', () => {
   beforeEach(() => {
     FakeRedis.subscribers = [];
+    FakeRedis.clients = [];
+  });
+
+  it('gives up at startup but retries a connection that drops later', async () => {
+    const redis = build();
+    const connecting = redis.onModuleInit();
+    const retry = FakeRedis.clients[0].options!.retryStrategy!;
+
+    // Mientras abre por primera vez, no reintenta: falla rápido.
+    expect(retry(3)).toBeNull();
+    await connecting;
+    expect(retry(3)).toBe(1_500);
+    expect(retry(100)).toBe(5_000);
+  });
+
+  it('is not ready while Redis is down and recovers when both reopen', async () => {
+    const redis = build();
+    await redis.onModuleInit();
+    const [client, subscriber] = FakeRedis.clients;
+
+    client.emit('close');
+    subscriber.emit('close');
+    expect(redis.isReady()).toBe(false);
+
+    client.emit('ready');
+    expect(redis.isReady()).toBe(false);
+    subscriber.emit('ready');
+    expect(redis.isReady()).toBe(true);
   });
 
   it('delivers events to a listener registered while it is still connecting', async () => {

@@ -9,6 +9,9 @@ import { Redis } from 'ioredis';
 
 export const TELEMETRY_CHANNEL = 'telemetry:events';
 
+/** Tope de espera entre reintentos cuando Redis se cae en marcha. */
+const MAX_RETRY_DELAY_MS = 5_000;
+
 export function telemetryKey(orderId: string): string {
   return `telemetry:order:${orderId}`;
 }
@@ -20,6 +23,9 @@ export class TelemetryRedis implements OnModuleInit, OnModuleDestroy {
   private subscriber: Redis | null = null;
   private ready = false;
   private reported = false;
+  /** Ya abrió una vez: desde aquí una caída se reintenta en vez de rendirse. */
+  private started = false;
+  private dropped = false;
 
   /**
    * Quién escucha el canal. Se guarda aparte porque Nest arranca los
@@ -41,7 +47,11 @@ export class TelemetryRedis implements OnModuleInit, OnModuleDestroy {
       maxRetriesPerRequest: 1,
       connectTimeout: 2_000,
       enableOfflineQueue: false,
-      retryStrategy: () => null,
+      // Al arrancar falla rápido; si se cae después, reintenta cada vez más
+      // espaciado (hasta 5 s). Sin esto la conexión quedaba cerrada para
+      // siempre y la consola y el radar no volvían hasta reiniciar Nest.
+      retryStrategy: (times: number) =>
+        this.started ? Math.min(times * 500, MAX_RETRY_DELAY_MS) : null,
     };
     this.client = new Redis(url, options);
     this.client.on('error', () => {
@@ -64,6 +74,9 @@ export class TelemetryRedis implements OnModuleInit, OnModuleDestroy {
         }
       });
       await this.subscriber.subscribe(TELEMETRY_CHANNEL);
+      this.watch(this.client);
+      this.watch(this.subscriber);
+      this.started = true;
       this.ready = true;
     } catch {
       this.fail('Redis no conecta. El reloj de vuelo no arranca.');
@@ -116,6 +129,33 @@ export class TelemetryRedis implements OnModuleInit, OnModuleDestroy {
     this.handlers.push(handler);
   }
 
+  /** Tras una caída, vuelve a estar listo cuando las dos conexiones reabren. */
+  private watch(connection: Redis): void {
+    connection.on('close', () => {
+      if (!this.started) {
+        return;
+      }
+      this.ready = false;
+      if (!this.dropped) {
+        this.dropped = true;
+        this.logger.warn('Redis se desconectó. Reintentando…');
+      }
+    });
+    connection.on('ready', () => {
+      if (
+        this.client?.status !== 'ready' ||
+        this.subscriber?.status !== 'ready'
+      ) {
+        return;
+      }
+      this.ready = true;
+      if (this.dropped) {
+        this.dropped = false;
+        this.logger.log('Redis volvió a conectar.');
+      }
+    });
+  }
+
   private fail(message: string): void {
     this.ready = false;
     if (this.reported) {
@@ -126,6 +166,7 @@ export class TelemetryRedis implements OnModuleInit, OnModuleDestroy {
   }
 
   private disconnect(): void {
+    this.started = false;
     this.ready = false;
     this.subscriber?.disconnect();
     this.client?.disconnect();
