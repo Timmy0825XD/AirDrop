@@ -107,19 +107,29 @@ export function useConsole(source: RadarSource) {
     }
   }, [source]);
 
-  // Al abrir: si la consola responde, está encendida; un 404 la apaga.
+  // Al abrir: si el reloj responde, la consola está encendida; un 404 la apaga.
+  // Si después falla otra lectura (p. ej. Redis caído), sigue encendida y lo
+  // avisa: un 500 no es lo mismo que una consola apagada.
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
         await source.control.clock();
-        const [timeline, actors, chaos] = await Promise.all([
+        const [timeline, actors, chaos] = await Promise.allSettled([
           source.control.timeline(TIMELINE_SIZE),
           source.control.actors(),
           source.control.chaos(),
         ]);
+        const failed = [timeline, actors, chaos].find((row) => row.status === "rejected");
         if (!cancelled) {
-          setState((current) => ({ ...current, status: "on", timeline, actors, chaos }));
+          setState((current) => ({
+            ...current,
+            status: "on",
+            timeline: timeline.status === "fulfilled" ? timeline.value : [],
+            actors: actors.status === "fulfilled" ? actors.value : ACTORS_OFF,
+            chaos: chaos.status === "fulfilled" ? chaos.value : CHAOS_OFF,
+            error: failed ? `La consola no cargó completa: ${messageOf(failed.reason)}` : null,
+          }));
         }
       } catch (error) {
         if (cancelled || (error instanceof ApiError && error.status === 401)) return;
